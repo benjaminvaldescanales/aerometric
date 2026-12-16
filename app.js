@@ -302,6 +302,33 @@ function loadScenario(n) {
   go('vivo');
 }
 
+// ======================= Sonidos del sensor =======================
+// Tonos generados por el teléfono (sin archivos de audio) + vibración. Se activan en Ajustes → Sensores.
+let AC = null;
+function audioCtx() { try { if (!AC) AC = new (window.AudioContext || window.webkitAudioContext)(); if (AC.state === 'suspended') AC.resume(); } catch (e) { AC = null; } return AC; }
+document.addEventListener('pointerdown', () => audioCtx(), { passive: true });
+const SOUNDS = {
+  conectado:    { n: [[660, .12], [990, .18]], v: [60, 40, 60] },
+  reconectado:  { n: [[660, .1], [880, .1], [990, .16]], v: [60, 40, 60] },
+  desconectado: { n: [[880, .14], [440, .26]], v: [300] },
+  bateriaBaja:  { n: [[440, .16], [0, .08], [440, .16], [0, .08], [440, .16]], v: [200, 100, 200, 100, 200] },
+  bateriaLlena: { n: [[523, .12], [659, .12], [784, .24]], v: [80, 60, 80] },
+  salto:        { n: [[1250, .05]], v: [25] },
+  error:        { n: [[220, .35]], v: [400] },
+};
+let lastJumpBeep = 0;
+function beep(kind) {
+  const s = SOUNDS[kind]; if (!s) return;
+  if (kind === 'salto') { if (S().sndJump === false) return; const now = Date.now(); if (now - lastJumpBeep < 300) return; lastJumpBeep = now; }
+  else if (S().sndSensor === false) return;
+  const ac = audioCtx();
+  if (ac) { let t = ac.currentTime + 0.02;
+    for (const [f, d] of s.n) { if (f) { const o = ac.createOscillator(), g = ac.createGain(); o.type = 'sine'; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.4, t + 0.01); g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+      o.connect(g); g.connect(ac.destination); o.start(t); o.stop(t + d + 0.03); } t += d + 0.03; } }
+  if (S().vibrate !== false && navigator.vibrate) { try { navigator.vibrate(s.v); } catch (e) {} }
+}
+
 // ======================= Bluetooth =======================
 const BT = {};
 const hasBT = () => !!(navigator.bluetooth && navigator.bluetooth.requestDevice);
@@ -314,7 +341,7 @@ async function scanSensor() {
     if (!s) { s = { name, playerId: null, battery: null }; db.sensors.push(s); save(); }
     await connectDev(dev);
     go('sensor', { name, nuevo: !s.playerId });
-  } catch (e) { if (e && e.name !== 'NotFoundError') toast('No se pudo conectar: ' + e.message); }
+  } catch (e) { if (e && e.name !== 'NotFoundError') { beep('error'); toast('No se pudo conectar: ' + e.message); } }
 }
 async function connectDev(dev) {
   const name = dev.name;
@@ -334,6 +361,7 @@ async function connectDev(dev) {
   try { onStatus(name, await b.statC.readValue()); } catch (e) {}
   await b.statC.startNotifications();
   b.connected = true;
+  beep(b.wasConnected ? 'reconectado' : 'conectado'); b.wasConnected = true;
   const L = db.live;
   if (L && !L.ending && (!b.sessionId || b.sessionId !== L.id)) { await sendCtrl(name, 1, liveSec()); }
   await b.jumpC.startNotifications();
@@ -341,7 +369,7 @@ async function connectDev(dev) {
 }
 function onDisc(name) {
   const b = BT[name]; if (!b) return;
-  b.connected = false; render();
+  b.connected = false; beep('desconectado'); render();
   if (b.manual) return;
   toast(name.replace('AeroMetric-', 'Sensor ') + ' se desconectó. Reintentando…');
   clearTimeout(b.retry);
@@ -350,17 +378,34 @@ function onDisc(name) {
 }
 async function sendCtrl(name, cmd, offset) {
   const b = BT[name]; if (!b || !b.ctrlC) return;
-  if (cmd === 1) { b.offset = offset || 0; b.sessionId = db.live ? db.live.id : null; }
+  if (cmd === 1) { b.offset = offset || 0; b.sessionId = db.live ? db.live.id : null; b.epoch = (b.epoch || 0) + 1; b.rx = new Set(); }
   try { await b.ctrlC.writeValue(new Uint8Array([cmd])); } catch (e) {}
 }
-function onStatus(name, dv) { const s = db.sensors.find(x => x.name === name); if (!s) return; const v = dv.getUint8(0); s.battery = v === 255 ? null : v; save(); scheduleRender(); }
+function onStatus(name, dv) {
+  const s = db.sensors.find(x => x.name === name); if (!s) return; const v = dv.getUint8(0);
+  const prev = s.battery; s.battery = v === 255 ? null : v;
+  const nm = name.replace('AeroMetric-', 'Sensor ');
+  if (s.battery != null && s.battery <= 15 && (prev == null || prev > 15)) { beep('bateriaBaja'); toast(nm + ': batería baja (' + s.battery + ' %). Cárgalo pronto.'); }
+  if (s.battery != null && prev != null && prev < 100 && s.battery >= 100) { beep('bateriaLlena'); toast(nm + ': carga completa.'); }
+  syncSensor(name, dv);
+  save(); scheduleRender();
+}
+// Revisa que no falten saltos: el sensor informa cada 5 s si tiene la sesión activa y cuántos saltos guarda.
+function syncSensor(name, dv) {
+  const b = BT[name], L = db.live; if (!b || !b.connected || !L || L.ending || L.demo || dv.byteLength < 4) return;
+  const active = dv.getUint8(1), n = dv.getUint16(2, true), now = Date.now();
+  if (b.syncAt && now - b.syncAt < 8000) return;
+  if (b.sessionId === L.id && active === 0) { b.syncAt = now; sendCtrl(name, 1, liveSec()); return; }   // el sensor se reinició: retomar la sesión
+  if (b.sessionId === L.id && n > (b.rx ? b.rx.size : 0)) { b.syncAt = now; sendCtrl(name, 3); }          // faltan saltos: pedir que los reenvíe
+}
 function onJump(name, dv) {
   const seq = dv.getUint16(0, true), flight = dv.getUint16(2, true), hmm = dv.getUint16(4, true), tms = dv.getUint32(6, true);
   const s = db.sensors.find(x => x.name === name); if (!s) return;
   const b = BT[name];
   s.lastH = hmm / 10; s.lastAt = Date.now(); s.count = (s.count || 0) + 1;
+  beep('salto');
   const L = db.live;
-  if (L && s.playerId && b && b.sessionId === L.id && tms > 0) addJump(s.playerId, b.offset + tms / 1000, hmm / 10, flight, name + ':' + seq);
+  if (L && s.playerId && b && b.sessionId === L.id && tms > 0) { if (!b.rx) b.rx = new Set(); b.rx.add(seq); addJump(s.playerId, b.offset + tms / 1000, hmm / 10, flight, name + ':' + (b.epoch || 0) + ':' + seq); }
   else scheduleRender();
 }
 async function reconnectKnown() {
@@ -913,7 +958,8 @@ function vAjustes() {
     rowItem('Datos que se ven', shown + ' de ' + DATA.length + ' datos activos · se aplica a En vivo, fichas y resúmenes', null, 'data-ajx="datos"', 'grafico') +
     rowItem('Pantalla En vivo', 'Vista ' + st.defView + ' · ordenada por ' + st.defSort, null, 'data-ajx="envivo"', 'vivo') +
     rowItem('Alertas', 'Umbral ' + st.threshold + ' % · ' + [st.alertCarga !== false ? 'carga' : null, st.alertAltura !== false ? 'altura' : null].filter(Boolean).join(' y ') + (st.vibrate ? ' · vibración' : ''), null, 'data-ajx="alertas"', 'info') + '</div>';
-  h += label('Sensores') + '<div class="group">' + rowItem('Dispositivos', con + ' de ' + db.sensors.length + ' conectados · asignar a jugadores', null, 'data-go="dispositivos"', 'sensor') + rowItem('Buscar dispositivos', 'Agregar un sensor nuevo', null, 'data-go="buscar"', 'bt') + '</div>';
+  h += label('Sensores') + '<div class="group">' + rowItem('Dispositivos', con + ' de ' + db.sensors.length + ' conectados · asignar a jugadores', null, 'data-go="dispositivos"', 'sensor') + rowItem('Buscar dispositivos', 'Agregar un sensor nuevo', null, 'data-go="buscar"', 'bt') + '</div>' +
+    label('Sonidos del sensor') + '<div class="group">' + toggleRow('Sonidos del sensor', 'Al conectar, desconectar, reconectar, batería baja (15 %) y carga completa', S().sndSensor !== false, 'data-chk="sndSensor"') + toggleRow('Sonido en cada salto', 'Un pitido corto cada vez que llega un salto', S().sndJump !== false, 'data-chk="sndJump"') + rowItem('Probar sonidos', 'Toca para escuchar el de conexión', null, 'data-a="testSnd"', 'bt') + '</div>';
   h += label('Datos') + '<div class="group">' + rowItem('Exportar y respaldo', 'CSV para el preparador físico · copia de seguridad', null, 'data-ajx="respaldo"', 'calendario') +
     rowItem('Pruebas con usuarios', 'Escenarios 1, 2 y 3 · modo demostración · pausa', null, 'data-ajx="pruebas"', 'jugadores') + '</div>';
   h += label('Información') + '<div class="group">' + rowItem('Acerca de AeroMetric', 'Qué es y cómo se calculan los datos', null, 'data-ajx="acerca"', 'info') + '</div>';
@@ -1161,6 +1207,7 @@ function act(a, d, el) {
     case 'calc': return calcModal(d.v);
     case 'more': { const x = MORE[d.v]; return modal('<h2>' + x[0] + '</h2><p>' + x[1].replace('{U}', S().threshold) + '</p><button class="btn" data-a="close">Entendido</button>'); }
     case 'scan': return scanSensor();
+    case 'testSnd': { const k = ['conectado', 'salto', 'desconectado', 'bateriaBaja', 'bateriaLlena']; let i = 0; const nx = () => { if (i < k.length) { const was = S().sndSensor, wj = S().sndJump; S().sndSensor = true; S().sndJump = true; lastJumpBeep = 0; beep(k[i++]); S().sndSensor = was; S().sndJump = wj; setTimeout(nx, 900); } }; nx(); return toast('Conectar · salto · desconectar · batería baja · carga completa'); }
     case 'btHelp': return btHelp();
     case 'hideGuide': S().guide = false; save(); return render();
     case 'guide': S().guide = true; save(); return go('sesion');
