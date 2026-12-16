@@ -348,16 +348,20 @@ async function connectDev(dev) {
   const b = BT[name] = BT[name] || { offset: 0 };
   b.device = dev;
   if (!b.listen) { dev.addEventListener('gattserverdisconnected', () => onDisc(name)); b.listen = true; }
-  const server = await dev.gatt.connect();
+  // Al aire libre la conexión puede quedarse "colgada": si no conecta en 12 s se corta y se reintenta.
+  const withTimeout = (p, ms) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('tiempo agotado')), ms))]);
+  let server;
+  try { server = await withTimeout(dev.gatt.connect(), 12000); }
+  catch (e) { try { dev.gatt.disconnect(); } catch (_) {} throw e; }
   const svc = await server.getPrimaryService(SVC);
   b.jumpC = await svc.getCharacteristic(JUMP);
   b.statC = await svc.getCharacteristic(STATUS);
   b.ctrlC = await svc.getCharacteristic(CTRL);
-  if (!b.hooked) {
-    b.statC.addEventListener('characteristicvaluechanged', e => onStatus(name, e.target.value));
-    b.jumpC.addEventListener('characteristicvaluechanged', e => onJump(name, e.target.value));
-    b.hooked = b.jumpC;
-  }
+  // Tras una reconexión el navegador entrega características NUEVAS: hay que volver a escucharlas
+  // (antes solo se escuchaban las de la primera conexión y por eso dejaban de llegar los saltos).
+  if (b.hookedJ !== b.jumpC) { b.jumpC.addEventListener('characteristicvaluechanged', e => onJump(name, e.target.value)); b.hookedJ = b.jumpC; }
+  if (b.hookedS !== b.statC) { b.statC.addEventListener('characteristicvaluechanged', e => onStatus(name, e.target.value)); b.hookedS = b.statC; }
+  b.lastRx = Date.now();
   try { onStatus(name, await b.statC.readValue()); } catch (e) {}
   await b.statC.startNotifications();
   b.connected = true;
@@ -382,6 +386,7 @@ async function sendCtrl(name, cmd, offset) {
   try { await b.ctrlC.writeValue(new Uint8Array([cmd])); } catch (e) {}
 }
 function onStatus(name, dv) {
+  if (BT[name]) BT[name].lastRx = Date.now();
   const s = db.sensors.find(x => x.name === name); if (!s) return; const v = dv.getUint8(0);
   const prev = s.battery; s.battery = v === 255 ? null : v;
   const nm = name.replace('AeroMetric-', 'Sensor ');
@@ -401,13 +406,26 @@ function syncSensor(name, dv) {
 function onJump(name, dv) {
   const seq = dv.getUint16(0, true), flight = dv.getUint16(2, true), hmm = dv.getUint16(4, true), tms = dv.getUint32(6, true);
   const s = db.sensors.find(x => x.name === name); if (!s) return;
-  const b = BT[name];
+  const b = BT[name]; if (b) b.lastRx = Date.now();
   s.lastH = hmm / 10; s.lastAt = Date.now(); s.count = (s.count || 0) + 1;
   beep('salto');
   const L = db.live;
   if (L && s.playerId && b && b.sessionId === L.id && tms > 0) { if (!b.rx) b.rx = new Set(); b.rx.add(seq); addJump(s.playerId, b.offset + tms / 1000, hmm / 10, flight, name + ':' + (b.epoch || 0) + ':' + seq); }
   else scheduleRender();
 }
+// Vigilante de señal: el sensor manda su estado cada 5 s. Si pasan 15 s sin noticias aunque figure
+// "conectado", la conexión quedó muerta (típico al aire libre): se corta y se reconecta sola.
+setInterval(() => {
+  for (const name in BT) {
+    const b = BT[name];
+    if (b.connected && !b.manual && b.lastRx && Date.now() - b.lastRx > 15000) {
+      b.lastRx = Date.now();
+      toast(name.replace('AeroMetric-', 'Sensor ') + ': sin señal. Reconectando…');
+      try { b.device.gatt.disconnect(); } catch (e) {}
+      setTimeout(() => { if (b.connected) onDisc(name); }, 2000);   // por si el navegador no avisa el corte
+    }
+  }
+}, 5000);
 async function reconnectKnown() {
   if (!navigator.bluetooth || !navigator.bluetooth.getDevices) return;
   try {
