@@ -403,13 +403,20 @@ function syncSensor(name, dv) {
   if (b.sessionId === L.id && active === 0) { b.syncAt = now; sendCtrl(name, 1, liveSec()); return; }   // el sensor se reinició: retomar la sesión
   if (b.sessionId === L.id && n > (b.rx ? b.rx.size : 0)) { b.syncAt = now; sendCtrl(name, 3); }          // faltan saltos: pedir que los reenvíe
 }
+// Altura mínima para que un salto cuente (el sensor manda todos desde ~2 cm; la app filtra)
+function minH() { const v = parseFloat(S().minH); return isNaN(v) ? 7.5 : v; }
 function onJump(name, dv) {
   const seq = dv.getUint16(0, true), flight = dv.getUint16(2, true), hmm = dv.getUint16(4, true), tms = dv.getUint32(6, true);
   const s = db.sensors.find(x => x.name === name); if (!s) return;
   const b = BT[name]; if (b) b.lastRx = Date.now();
+  const L = db.live;
+  if (hmm / 10 < minH()) {   // salto bajo el mínimo: se descarta, pero se marca como recibido para no pedirlo de nuevo
+    if (L && b && b.sessionId === L.id && tms > 0) { if (!b.rx) b.rx = new Set(); b.rx.add(seq); }
+    s.lowCount = (s.lowCount || 0) + 1; s.lastLow = hmm / 10;
+    return scheduleRender();
+  }
   s.lastH = hmm / 10; s.lastAt = Date.now(); s.count = (s.count || 0) + 1;
   beep('salto');
-  const L = db.live;
   if (L && s.playerId && b && b.sessionId === L.id && tms > 0) { if (!b.rx) b.rx = new Set(); b.rx.add(seq); addJump(s.playerId, b.offset + tms / 1000, hmm / 10, flight, name + ':' + (b.epoch || 0) + ':' + seq); }
   else scheduleRender();
 }
@@ -976,7 +983,8 @@ function vAjustes() {
     rowItem('Datos que se ven', shown + ' de ' + DATA.length + ' datos activos · se aplica a En vivo, fichas y resúmenes', null, 'data-ajx="datos"', 'grafico') +
     rowItem('Pantalla En vivo', 'Vista ' + st.defView + ' · ordenada por ' + st.defSort, null, 'data-ajx="envivo"', 'vivo') +
     rowItem('Alertas', 'Umbral ' + st.threshold + ' % · ' + [st.alertCarga !== false ? 'carga' : null, st.alertAltura !== false ? 'altura' : null].filter(Boolean).join(' y ') + (st.vibrate ? ' · vibración' : ''), null, 'data-ajx="alertas"', 'info') + '</div>';
-  h += label('Sensores') + '<div class="group">' + rowItem('Dispositivos', con + ' de ' + db.sensors.length + ' conectados · asignar a jugadores', null, 'data-go="dispositivos"', 'sensor') + rowItem('Buscar dispositivos', 'Agregar un sensor nuevo', null, 'data-go="buscar"', 'bt') + '</div>' +
+  h += label('Sensores') + '<div class="group">' + rowItem('Dispositivos', con + ' de ' + db.sensors.length + ' conectados · asignar a jugadores', null, 'data-go="dispositivos"', 'sensor') + rowItem('Buscar dispositivos', 'Agregar un sensor nuevo', null, 'data-go="buscar"', 'bt') +
+    '<div class="ritem static"><div class="rtx"><b>Altura mínima del salto</b><span>Los saltos más bajos no se cuentan (evita amortiguaciones y pasos)</span></div><span class="sel"><select data-ch="minH">' + [0, 5, 7.5, 10, 15].map(v => '<option value="' + v + '"' + (minH() === v ? ' selected' : '') + '>' + (v === 0 ? 'Sin mínimo' : String(v).replace('.', ',') + ' cm') + '</option>').join('') + '</select></span></div></div>' +
     label('Sonidos del sensor') + '<div class="group">' + toggleRow('Sonidos del sensor', 'Al conectar, desconectar, reconectar, batería baja (15 %) y carga completa', S().sndSensor !== false, 'data-chk="sndSensor"') + toggleRow('Sonido en cada salto', 'Un pitido corto cada vez que llega un salto', S().sndJump !== false, 'data-chk="sndJump"') + rowItem('Probar sonidos', 'Toca para escuchar el de conexión', null, 'data-a="testSnd"', 'bt') + '</div>';
   h += label('Datos') + '<div class="group">' + rowItem('Exportar y respaldo', 'CSV para el preparador físico · copia de seguridad', null, 'data-ajx="respaldo"', 'calendario') +
     rowItem('Pruebas con usuarios', 'Escenarios 1, 2 y 3 · modo demostración · pausa', null, 'data-ajx="pruebas"', 'jugadores') + '</div>';
@@ -1341,7 +1349,7 @@ document.addEventListener('change', e => {
       save(); render(); }); return; }
   if (d.ch) {
     const v = el.value;
-    if (d.ch === 'threshold' || d.ch === 'demoSpeed') S()[d.ch] = parseInt(v, 10); else S()[d.ch] = v;
+    if (d.ch === 'threshold' || d.ch === 'demoSpeed') S()[d.ch] = parseInt(v, 10); else if (d.ch === 'minH') S().minH = parseFloat(v); else S()[d.ch] = v;
     if (d.ch === 'demoSpeed' && db.live && db.live.demo) db.live.speed = S().demoSpeed;
     save(); render();
   } else if (d.chk) {
