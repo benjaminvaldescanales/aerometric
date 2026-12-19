@@ -382,7 +382,7 @@ function onDisc(name) {
 }
 async function sendCtrl(name, cmd, offset) {
   const b = BT[name]; if (!b || !b.ctrlC) return;
-  if (cmd === 1) { b.offset = offset || 0; b.sessionId = db.live ? db.live.id : null; b.epoch = (b.epoch || 0) + 1; b.rx = new Set(); }
+  if (cmd === 1) { b.offset = offset || 0; b.sessionId = db.live ? db.live.id : null; b.epoch = Date.now(); /* único aunque se recargue la app */ b.rx = new Set(); }
   try { await b.ctrlC.writeValue(new Uint8Array([cmd])); } catch (e) {}
 }
 function onStatus(name, dv) {
@@ -410,6 +410,9 @@ function onJump(name, dv) {
   const s = db.sensors.find(x => x.name === name); if (!s) return;
   const b = BT[name]; if (b) b.lastRx = Date.now();
   const L = db.live;
+  // Al reconectarse, el sensor reenvía TODOS los saltos de la sesión: los que ya llegaron se ignoran
+  // (sin pitido ni conteo), solo se agregan los que faltaban.
+  if (L && b && b.sessionId === L.id && tms > 0 && b.rx && b.rx.has(seq)) return;
   if (hmm / 10 < minH()) {   // salto bajo el mínimo: se descarta, pero se marca como recibido para no pedirlo de nuevo
     if (L && b && b.sessionId === L.id && tms > 0) { if (!b.rx) b.rx = new Set(); b.rx.add(seq); }
     s.lowCount = (s.lowCount || 0) + 1; s.lastLow = hmm / 10;
