@@ -181,11 +181,11 @@ function togglePause() {
   else { L.pausedAt = Date.now(); L.userPaused = true; }
   save(); render();
 }
-function addJump(pid, sec, hCm, flightMs, key) {
+function addJump(pid, sec, hCm, flightMs, key, hvCm) {
   const L = db.live; if (!L || L.pausedAt) return;
   const r = L.players[pid]; if (!r) return;
   if (key != null) { if (r.seen[key]) return; r.seen[key] = 1; }
-  r.jumps.push([Math.round(sec * 10) / 10, Math.round(hCm * 10) / 10, flightMs || null]);
+  r.jumps.push([Math.round(sec * 10) / 10, Math.round(hCm * 10) / 10, flightMs || null, hvCm ? Math.round(hvCm * 10) / 10 : null]);
   r.jumps.sort((a, b) => a[0] - b[0]);
   checkAlert(pid); save(); scheduleRender();
 }
@@ -409,8 +409,20 @@ function syncSensor(name, dv) {
 }
 // Altura mínima para que un salto cuente (el sensor manda todos desde ~2 cm; la app filtra)
 function minH() { const v = parseFloat(S().minH); return isNaN(v) ? 7.5 : v; }
+// Cálculo de la altura: 'vuelo' = solo tiempo de vuelo (h = g·t²/8) · 'prom' = promedio con la altura por
+// velocidad de despegue cuando el sensor la entrega · 'verif' = además descarta el salto si las dos difieren
+// más que la tolerancia (S().hTol, 30 % por defecto). Sin dato de despegue (p. ej. ataque con carrera) se usa el vuelo.
+function hMode() { return S().hMode || 'vuelo'; }
+function jumpHeight(hf, hv) {
+  if (!hv || hMode() === 'vuelo') return { h: hf, ok: true };
+  const tol = (parseFloat(S().hTol) || 30) / 100;
+  const ok = Math.abs(hf - hv) / Math.max(hf, hv) <= tol;
+  if (hMode() === 'verif' && !ok) return { h: hf, ok: false };
+  return { h: (hf + hv) / 2, ok: true };
+}
 function onJump(name, dv) {
   const seq = dv.getUint16(0, true), flight = dv.getUint16(2, true), hmm = dv.getUint16(4, true), tms = dv.getUint32(6, true);
+  const hv = dv.byteLength >= 12 ? dv.getUint16(10, true) / 10 : 0;   // altura por velocidad de despegue (sensor v5)
   const s = db.sensors.find(x => x.name === name); if (!s) return;
   const b = BT[name]; if (b) b.lastRx = Date.now();
   const L = db.live;
@@ -421,14 +433,15 @@ function onJump(name, dv) {
   // Al reconectarse, el sensor reenvía TODOS los saltos de la sesión: los que ya llegaron se ignoran
   // (sin pitido ni conteo), solo se agregan los que faltaban.
   if (L && b && b.sessionId === L.id && tms > 0 && b.rx && b.rx.has(seq)) return;
-  if (hmm / 10 < minH()) {   // salto bajo el mínimo: se descarta, pero se marca como recibido para no pedirlo de nuevo
+  const jh = jumpHeight(hmm / 10, hv);
+  if (hmm / 10 < minH() || !jh.ok) {   // bajo el mínimo o las dos alturas no coinciden: se descarta, pero se marca como recibido
     if (L && b && b.sessionId === L.id && tms > 0) { if (!b.rx) b.rx = new Set(); b.rx.add(seq); }
-    s.lowCount = (s.lowCount || 0) + 1; s.lastLow = hmm / 10;
+    s.lowCount = (s.lowCount || 0) + 1; s.lastLow = hmm / 10; if (!jh.ok) s.mismatch = (s.mismatch || 0) + 1;
     return scheduleRender();
   }
-  s.lastH = hmm / 10; s.lastAt = Date.now(); s.count = (s.count || 0) + 1;
+  s.lastH = jh.h; s.lastAt = Date.now(); s.count = (s.count || 0) + 1;
   beep('salto');
-  if (L && s.playerId && b && b.sessionId === L.id && tms > 0) { if (!b.rx) b.rx = new Set(); b.rx.add(seq); addJump(s.playerId, b.offset + tms / 1000, hmm / 10, flight, name + ':' + (b.epoch || 0) + ':' + seq); }
+  if (L && s.playerId && b && b.sessionId === L.id && tms > 0) { if (!b.rx) b.rx = new Set(); b.rx.add(seq); addJump(s.playerId, b.offset + tms / 1000, jh.h, flight, name + ':' + (b.epoch || 0) + ':' + seq, hv); }
   else scheduleRender();
 }
 // Vigilante de señal: el sensor manda su estado cada 5 s. Si pasan 15 s sin noticias aunque figure
@@ -995,7 +1008,8 @@ function vAjustes() {
     rowItem('Pantalla En vivo', 'Vista ' + st.defView + ' · ordenada por ' + st.defSort, null, 'data-ajx="envivo"', 'vivo') +
     rowItem('Alertas', 'Umbral ' + st.threshold + ' % · ' + [st.alertCarga !== false ? 'carga' : null, st.alertAltura !== false ? 'altura' : null].filter(Boolean).join(' y ') + (st.vibrate ? ' · vibración' : ''), null, 'data-ajx="alertas"', 'info') + '</div>';
   h += label('Sensores') + '<div class="group">' + rowItem('Dispositivos', con + ' de ' + db.sensors.length + ' conectados · asignar a jugadores', null, 'data-go="dispositivos"', 'sensor') + rowItem('Buscar dispositivos', 'Agregar un sensor nuevo', null, 'data-go="buscar"', 'bt') +
-    '<div class="ritem static"><div class="rtx"><b>Altura mínima del salto</b><span>Los saltos más bajos no se cuentan (evita amortiguaciones y pasos)</span></div><span class="sel"><select data-ch="minH">' + [0, 5, 7.5, 10, 15].map(v => '<option value="' + v + '"' + (minH() === v ? ' selected' : '') + '>' + (v === 0 ? 'Sin mínimo' : String(v).replace('.', ',') + ' cm') + '</option>').join('') + '</select></span></div></div>' +
+    '<div class="ritem static"><div class="rtx"><b>Altura mínima del salto</b><span>Los saltos más bajos no se cuentan (evita amortiguaciones y pasos)</span></div><span class="sel"><select data-ch="minH">' + [0, 5, 7.5, 10, 15].map(v => '<option value="' + v + '"' + (minH() === v ? ' selected' : '') + '>' + (v === 0 ? 'Sin mínimo' : String(v).replace('.', ',') + ' cm') + '</option>').join('') + '</select></span></div>' +
+    '<div class="ritem static"><div class="rtx"><b>Cálculo de la altura</b><span>Tiempo de vuelo, o también la velocidad de despegue (sensor v5)</span></div><span class="sel"><select data-ch="hMode">' + [['vuelo', 'Solo tiempo de vuelo'], ['prom', 'Promedio de ambos'], ['verif', 'Promedio y descarta si no coinciden']].map(o => '<option value="' + o[0] + '"' + (hMode() === o[0] ? ' selected' : '') + '>' + o[1] + '</option>').join('') + '</select></span></div></div>' +
     label('Sonidos del sensor') + '<div class="group">' + toggleRow('Sonidos del sensor', 'Al conectar, desconectar, reconectar, batería baja (15 %) y carga completa', S().sndSensor !== false, 'data-chk="sndSensor"') + toggleRow('Sonido en cada salto', 'Un pitido corto cada vez que llega un salto', S().sndJump !== false, 'data-chk="sndJump"') + rowItem('Probar sonidos', 'Toca para escuchar el de conexión', null, 'data-a="testSnd"', 'bt') + '</div>';
   h += label('Datos') + '<div class="group">' + rowItem('Exportar y respaldo', 'CSV para el preparador físico · copia de seguridad', null, 'data-ajx="respaldo"', 'calendario') +
     rowItem('Pruebas con usuarios', 'Escenarios 1, 2 y 3 · modo demostración · pausa', null, 'data-ajx="pruebas"', 'jugadores') + '</div>';
@@ -1211,9 +1225,9 @@ function csvSummary(list) {
   return '﻿' + rows.map(csvRow).join('\n');
 }
 function csvJumps() {
-  const rows = [['Fecha sesión', 'Tipo', 'Número', 'Jugador', 'Segundo', 'Altura (cm)', 'Tiempo de vuelo (ms)']];
+  const rows = [['Fecha sesión', 'Tipo', 'Número', 'Jugador', 'Segundo', 'Altura (cm)', 'Tiempo de vuelo (ms)', 'Altura por vuelo (cm)', 'Altura por despegue (cm)']];
   for (const s of db.sessions) { const t = db.teams.find(x => x.id === s.teamId) || team();
-    for (const p of t.players) { const r = s.players[p.id]; if (!r) continue; for (const j of r.jumps) rows.push([new Date(s.start).toLocaleString('es-CL'), s.type, p.num, fullName(p), j[0], fmt(j[1], 1), j[2] || '']); } }
+    for (const p of t.players) { const r = s.players[p.id]; if (!r) continue; for (const j of r.jumps) rows.push([new Date(s.start).toLocaleString('es-CL'), s.type, p.num, fullName(p), j[0], fmt(j[1], 1), j[2] || '', j[2] ? fmt(9.81 * Math.pow(j[2] / 1000, 2) / 8 * 100, 1) : '', j[3] != null ? fmt(j[3], 1) : '']); } }
   return '﻿' + rows.map(csvRow).join('\n');
 }
 function restore() {
