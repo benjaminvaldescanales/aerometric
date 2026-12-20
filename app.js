@@ -382,7 +382,7 @@ function onDisc(name) {
 }
 async function sendCtrl(name, cmd, offset) {
   const b = BT[name]; if (!b || !b.ctrlC) return;
-  if (cmd === 1) { b.offset = offset || 0; b.sessionId = db.live ? db.live.id : null; b.epoch = Date.now(); /* único aunque se recargue la app */ b.rx = new Set(); }
+  if (cmd === 1) { b.offset = offset || 0; b.sessionId = db.live ? db.live.id : null; b.epoch = Date.now(); /* único aunque se recargue la app */ b.rx = new Set(); b.seen = new Set(); }
   try { await b.ctrlC.writeValue(new Uint8Array([cmd])); } catch (e) {}
 }
 function onStatus(name, dv) {
@@ -397,9 +397,13 @@ function onStatus(name, dv) {
 }
 // Revisa que no falten saltos: el sensor informa cada 5 s si tiene la sesión activa y cuántos saltos guarda.
 function syncSensor(name, dv) {
-  const b = BT[name], L = db.live; if (!b || !b.connected || !L || L.ending || L.demo || dv.byteLength < 4) return;
+  const b = BT[name], L = db.live; if (!b || !b.connected || dv.byteLength < 4) return;
   const active = dv.getUint8(1), n = dv.getUint16(2, true), now = Date.now();
   if (b.syncAt && now - b.syncAt < 8000) return;
+  // Sin entrenamiento en la app pero el sensor sigue con una sesión abierta (de antes): se cierra,
+  // para que deje de guardar saltos y no los reenvíe al reconectarse.
+  if (!L || L.demo) { if (active === 1) { b.syncAt = now; sendCtrl(name, 2); } return; }
+  if (L.ending) return;
   if (b.sessionId === L.id && active === 0) { b.syncAt = now; sendCtrl(name, 1, liveSec()); return; }   // el sensor se reinició: retomar la sesión
   if (b.sessionId === L.id && n > (b.rx ? b.rx.size : 0)) { b.syncAt = now; sendCtrl(name, 3); }          // faltan saltos: pedir que los reenvíe
 }
@@ -410,6 +414,10 @@ function onJump(name, dv) {
   const s = db.sensors.find(x => x.name === name); if (!s) return;
   const b = BT[name]; if (b) b.lastRx = Date.now();
   const L = db.live;
+  // Cada salto se cuenta una sola vez: si el sensor lo reenvía (al reconectarse), se reconoce por su
+  // número, su momento y su vuelo, y se ignora, haya o no un entrenamiento en curso.
+  const key = seq + '|' + tms + '|' + flight + '|' + hmm;
+  if (b) { if (!b.seen) b.seen = new Set(); if (b.seen.has(key)) return; b.seen.add(key); }
   // Al reconectarse, el sensor reenvía TODOS los saltos de la sesión: los que ya llegaron se ignoran
   // (sin pitido ni conteo), solo se agregan los que faltaban.
   if (L && b && b.sessionId === L.id && tms > 0 && b.rx && b.rx.has(seq)) return;
